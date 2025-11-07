@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>簡易 MIDI 電吉他</title>
+<style>
+body{font-family:system-ui, -apple-system, Segoe UI, Roboto, Noto Sans, Arial, "PingFang TC", "Heiti TC", "Microsoft JhengHei", sans-serif;margin:0;padding:24px;background:#0f1220;color:#eaeef2}
+h1{font-size:20px;margin:0 0 12px}
+.controls{margin:16px 0 8px;display:flex;gap:8px;flex-wrap:wrap}
+button.primary{background:#3946a3;border:none;color:#fff;padding:8px 12px;border-radius:8px;cursor:pointer}
+button.ghost{background:transparent;border:1px solid #2d3566;color:#c8d0ff;padding:8px 12px;border-radius:8px;cursor:pointer}
+small{opacity:.8}
+.footer{margin-top:16px;font-size:12px;opacity:.75}
+
+/* Neck layout */
+.neck{background:linear-gradient(90deg,#6b4f33,#8a643f 35%,#6b4f33 70%,#5b452f);border-radius:10px;padding:14px 12px;box-shadow:inset 0 0 0 2px rgba(0,0,0,.25), inset 0 0 30px rgba(0,0,0,.25);}
+.string-row{display:flex;align-items:stretch;gap:0;flex-wrap:nowrap;margin:6px 0;position:relative}
+.string-label{width:44px;min-width:44px;max-width:44px;display:flex;align-items:center;justify-content:flex-start;color:#eaeef2;opacity:.85;font-size:12px}
+.fret{appearance:none;border:none;margin:0;padding:0;color:#eaeef2;background:rgba(17,22,40,.25);height:44px;cursor:pointer;position:relative;user-select:none}
+.fret:hover{background:rgba(17,22,40,.35)}
+.fret.playing{background:#3946a3}
+.fret::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:linear-gradient(#bbb,#eee,#bbb)} /* fret wire */
+.fret.nut::before{width:6px;background:linear-gradient(#ddd,#fff,#ddd)} /* nut */
+.string-line{position:absolute;left:44px;right:0;top:50%;height:2px;background:linear-gradient(90deg,rgba(255,255,255,.65),rgba(255,255,255,.25));pointer-events:none}
+.marker{position:absolute;bottom:-12px;width:8px;height:8px;border-radius:50%;background:rgba(255,255,255,.6);left:50%;transform:translateX(-50%)}
+.markers{position:relative;height:0}
+</style>
+</head>
+<body>
+<h1>簡易 MIDI 電吉他</h1>
+<div class="controls">
+<button class="primary" id="resume">啟用音訊</button>
+<button class="ghost" id="stop">停止全部</button>
+<label style="display:flex;align-items:center;gap:6px">
+  音量 <input id="volume" type="range" min="0" max="1" step="0.01" value="0.5">
+</label>
+<label style="display:flex;align-items:center;gap:6px">
+  延音 <input id="sustain" type="range" min="0.2" max="3" step="0.1" value="1.2">
+</label>
+<label style="display:flex;align-items:center;gap:6px">
+  波形
+  <select id="wave">
+    <option value="sawtooth" selected>鋸齒</option>
+    <option value="triangle">三角</option>
+    <option value="square">方波</option>
+    <option value="sine">正弦</option>
+  </select>
+  失真 <input id="drive" type="range" min="0" max="40" step="1" value="12">
+</label>
+</div>
+<small>點擊每個品格來彈奏。標準調弦：E A D G B E。0–12 品同一行。</small>
+<div id="guitar" class="neck" aria-label="guitar"></div>
+<div class="footer">僅使用 WebAudio（非系統 MIDI）。</div>
+<script>
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+const masterGain = audioCtx.createGain();
+masterGain.gain.value = 0.5;
+masterGain.connect(audioCtx.destination);
+
+// UI controls
+const volumeEl = document.getElementById("volume");
+const sustainEl = document.getElementById("sustain");
+const waveEl = document.getElementById("wave");
+const driveEl = document.getElementById("drive");
+volumeEl.addEventListener("input", () => { masterGain.gain.value = Number(volumeEl.value); });
+
+// simple guitar-ish voice: detuned saws -> lowpass -> AMP env with quick attack/decay
+function playNote(frequency, duration = Number(sustainEl?.value || 1.2)) {
+  const now = audioCtx.currentTime;
+
+  const osc1 = audioCtx.createOscillator();
+  const osc2 = audioCtx.createOscillator();
+  const waveform = (waveEl?.value) || "sawtooth";
+  osc1.type = waveform;
+  osc2.type = waveform;
+  osc1.frequency.value = frequency;
+  osc2.frequency.value = frequency * 1.003;
+
+  const lpf = audioCtx.createBiquadFilter();
+  lpf.type = "lowpass";
+  lpf.frequency.setValueAtTime(2200, now);
+  lpf.Q.value = 0.8;
+
+  const drive = audioCtx.createWaveShaper();
+  const k = Number(driveEl?.value || 12);
+  drive.curve = makeDistortionCurve(k);
+
+  const amp = audioCtx.createGain();
+  amp.gain.setValueAtTime(0.0001, now);
+  amp.gain.exponentialRampToValueAtTime(1.0, now + 0.01);
+  amp.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+  osc1.connect(lpf);
+  osc2.connect(lpf);
+  lpf.connect(drive);
+  drive.connect(amp);
+  amp.connect(masterGain);
+
+  osc1.start(now);
+  osc2.start(now);
+  osc1.stop(now + duration + 0.05);
+  osc2.stop(now + duration + 0.05);
+
+  return { stop: () => { amp.disconnect(); } };
+}
+
+function makeDistortionCurve(amount) {
+  const k = typeof amount === "number" ? amount : 0;
+  const n_samples = 44100;
+  const curve = new Float32Array(n_samples);
+  const deg = Math.PI / 180;
+  for (let i = 0; i < n_samples; ++i) {
+    const x = (i * 2) / n_samples - 1;
+    curve[i] = (3 + k) * x * 20 * deg / (Math.PI + k * Math.abs(x));
+  }
+  return curve;
+}
+
+const standard = [82.41, 110.00, 146.83, 196.00, 246.94, 329.63]; // E2 A2 D3 G3 B3 E4
+const stringNames = ["E2","A2","D3","G3","B3","E4"];
+
+const guitarEl = document.getElementById("guitar");
+
+// compute visually realistic fret segment widths (nut->fret1 ... fret12->fret13)
+function computeFretSegments(count = 13){
+  const scale = 1; // relative
+  const pos = []; // position from nut as fraction of scale
+  for(let n=0;n<=count;n++){
+    pos[n] = 1 - 1/Math.pow(2, n/12);
+  }
+  const seg = [];
+  for(let n=0;n<count;n++){
+    seg[n] = pos[n+1] - pos[n];
+  }
+  const total = seg.reduce((a,b)=>a+b,0);
+  return seg.map(s=> (s/total)*100); // percentages
+}
+const segmentPercents = computeFretSegments(13); // for frets 0..12
+
+function createUI() {
+  guitarEl.innerHTML = "";
+  for (let s = 0; s < 6; s++) {
+    const row = document.createElement("div");
+    row.className = "string-row";
+
+    const label = document.createElement("div");
+    label.className = "string-label";
+    label.textContent = stringNames[s];
+    row.appendChild(label);
+
+    const stringLine = document.createElement("div");
+    stringLine.className = "string-line";
+    row.appendChild(stringLine);
+
+    for (let f = 0; f <= 12; f++) {
+      const btn = document.createElement("button");
+      btn.className = "fret" + (f===0?" nut":"");
+      btn.style.flex = `0 0 ${segmentPercents[f]}%`;
+      btn.style.minWidth = `${segmentPercents[f]}%`;
+      btn.title = `${stringNames[s]} 第 ${f} 品`;
+      const freq = standard[s] * Math.pow(2, f / 12);
+      btn.addEventListener("click", async () => {
+        if (audioCtx.state !== "running") await audioCtx.resume();
+        btn.classList.add("playing");
+        playNote(freq);
+        setTimeout(() => btn.classList.remove("playing"), 180);
+      });
+      row.appendChild(btn);
+    }
+
+    guitarEl.appendChild(row);
+  }
+}
+
+document.getElementById("resume").addEventListener("click", () => audioCtx.resume());
+document.getElementById("stop").addEventListener("click", () => audioCtx.close().then(() => location.reload()));
+createUI();
+
+// Web MIDI (optional)
+if (navigator.requestMIDIAccess) {
+  navigator.requestMIDIAccess().then((midi) => {
+    for (const input of midi.inputs.values()) {
+      input.onmidimessage = (msg) => {
+        const [status, data1, data2] = msg.data;
+        const command = status & 0xf0;
+        if (command === 0x90 && data2 > 0) { // note on
+          const noteNumber = data1;
+          const freq = 440 * Math.pow(2, (noteNumber - 69) / 12);
+          if (audioCtx.state !== "running") audioCtx.resume();
+          playNote(freq);
+        }
+        // Note-off ignored (one-shot env). Could add sustained voices if needed.
+      };
+    }
+    midi.onstatechange = () => {
+      for (const input of midi.inputs.values()) {
+        input.onmidimessage = input.onmidimessage || (()=>{});
+      }
+    };
+  }).catch(()=>{});
+}
+</script>
+</body>
+</html>
